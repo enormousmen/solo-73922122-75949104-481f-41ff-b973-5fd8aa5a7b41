@@ -1,0 +1,22 @@
+  [PASS] 进行中事务卡显示设置保存点表单
+  [PASS] 初始无保存点提示
+  [PASS] 卡片显示保存点 A
+  [PASS] 卡片提供回退到 A 的按钮
+  [PASS] 服务端记录保存点 A
+  [PASS] R2 由 T1 持有
+  [PASS] 回退后 T1 仍在进行中
+  [PASS] 回退后 T1 只保留设点时的 R1 锁
+  [PASS] 回退后设点后的 R2 改动被撤销
+  [PASS] R2 锁已释放
+  [PASS] 公共库存 R1 仍为 100
+  [PASS] 目标保存点 A 保留在卡片上
+  [PASS] 等锁卡片不再显示设置保存点表单
+  [PASS] 等锁卡片提示不能新设保存点
+  [PASS] 等锁卡片仍提供更早保存点的回退按钮
+  [PASS] 服务端 T2 处于等待状态
+  [PASS] 等锁回退撤销了 T2 的排队请求
+  [PASS] R1 队列已清空
+  [PASS] 持锁者 T1 的锁不受影响
+
+jsdom 保存点 UI 验证完成：19 项检查，失败 0 项
+RESULT: UI SAVEPOINT CHECKS PASSED ✅

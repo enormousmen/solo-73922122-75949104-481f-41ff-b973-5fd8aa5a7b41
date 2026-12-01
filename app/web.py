@@ -102,6 +102,35 @@ def create_app(preload_classic: bool = True) -> Flask:
         except EngineError as e:
             return _engine_error(e)
 
+    # ------------------------------------------------------------- savepoints
+
+    @app.post("/api/transactions/<tx_id>/savepoints")
+    def create_savepoint(tx_id: str):
+        body = request.get_json(silent=True) or {}
+        name = body.get("name")
+        if not isinstance(name, str):
+            return jsonify({"ok": False, "error": {
+                "code": "bad_savepoint_name", "message": "缺少保存点名称 name（文本）。"}}), 400
+        try:
+            result = engine.create_savepoint(tx_id, name)
+            return jsonify({"ok": True, "result": result, "state": engine.snapshot()})
+        except EngineError as e:
+            return _engine_error(e)
+
+    @app.post("/api/transactions/<tx_id>/savepoints/rollback")
+    def rollback_to_savepoint(tx_id: str):
+        body = request.get_json(silent=True) or {}
+        name = body.get("name")
+        if not isinstance(name, str) or not name.strip():
+            return jsonify({"ok": False, "error": {
+                "code": "savepoint_not_found",
+                "message": "请选择一个保存点名称（提示重选）。事务与锁队列未做任何改动。"}}), 409
+        try:
+            result = engine.rollback_to_savepoint(tx_id, name)
+            return jsonify({"ok": True, "result": result, "state": engine.snapshot()})
+        except EngineError as e:
+            return _engine_error(e)
+
     # -------------------------------------------------------------- diagnosis
 
     @app.post("/api/diagnose")

@@ -52,7 +52,7 @@
     <div class="card">
       <div class="card-head">
         <h2>事务工作台 <span class="sub" id="tx-slot-hint"></span></h2>
-        <span class="hint">选择库存行与调整量 → 修改（申请行锁）→ 提交 / 回滚</span>
+        <span class="hint">选择库存行与调整量 → 修改（申请行锁）→ 提交 / 回滚；事务卡内可设保存点并回退</span>
       </div>
       <div id="tx-grid" class="tx-grid"></div>
       <div id="closed-list" class="closed-list" hidden></div>
@@ -66,6 +66,14 @@
         <button id="btn-rediagnose" class="btn btn-small" type="button">重新诊断</button>
       </div>
       <div id="diagnosis" class="diagnosis"></div>
+      <div class="diag-rules">
+        <p><strong>保存点规则</strong></p>
+        <ol>
+          <li>事务进行中且未等锁时，可在事务卡上设置多个不同名称的保存点。</li>
+          <li>回退只撤销<strong>设点之后</strong>本事务的改动与排队请求，保留设点时已持有的锁；目标点保留，更晚的点清除。</li>
+          <li>等锁时也可回退：撤销当前排队请求；设点后才排上并已获锁的请求，其改动会撤销、锁会释放并按原队列顺序交接。</li>
+        </ol>
+      </div>
       <div class="diag-rules">
         <p><strong>诊断规则</strong></p>
         <ol>

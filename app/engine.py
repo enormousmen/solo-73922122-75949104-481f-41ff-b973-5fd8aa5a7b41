@@ -11,7 +11,11 @@
 6. 按“等待者 -> 持锁者”的关系构造等待图（wait-for graph）并找环；
 7. 建议回滚环内“改动行数”最少的事务，行数相同选开启更晚（序号更大）的；
 8. 确认建议时重新核对环内等待关系指纹；变化则拒绝执行并保留库存与锁；
-9. 回滚撤销该事务全部改动、释放全部锁，再让等待者按原顺序接手。
+9. 回滚撤销该事务全部改动、释放全部锁，再让等待者按原顺序接手；
+10. 保存点（savepoint）：事务进行中且未等锁时可按名称设置多个保存点；
+    回退到保存点只撤销“设点之后”本事务的改动与排队请求，释放设点之后
+    获得的锁，保留设点时已持有的锁；目标点保留、更晚的点清除。回退与
+    锁交接在同一临界区内完成，其他操作只能看到回退前或交接后的状态。
 
 引擎不依赖任何第三方库，Flask 路由与测试脚本都通过 :class:`LockDrill`
 的方法操作它。
@@ -98,6 +102,26 @@ class Transaction:
     pending: Optional[Dict[str, Any]] = None        # 当前等待请求摘要
     closed_wall: Optional[str] = None
     close_reason: Optional[str] = None
+    savepoints: List["Savepoint"] = field(default_factory=list)  # 按设立顺序
+    sp_seq: int = 0                                 # 本事务保存点命名序号
+
+
+@dataclass
+class Savepoint:
+    """事务内的保存点。
+
+    只保存**恢复所需的最小状态**：每行“设点时相对于公共库存的累计改动量”
+    以及设点时已持有的行锁。反复改同一行只会覆盖该行的那个整数，不按修改
+    步数累积历史，因此恢复记录数不随修改次数增长（O(改动行数)，与步数无关）。
+    """
+
+    name: str
+    seq: int                                    # 本事务内设立序号，越大越晚
+    wall: str
+    delta_by_row: Dict[str, int] = field(default_factory=dict)
+    holds: set = field(default_factory=set)
+    touched_rows: set = field(default_factory=set)
+    change_steps: int = 0
 
 
 @dataclass
@@ -293,6 +317,8 @@ class LockDrill:
                 + f"；释放 {len(released)} 把行锁（{', '.join(released) if released else '无'}）。",
             )
             grants = self._release_and_pump_locked(tx_id, released)
+            # 事务结束后保存点随之失效（恢复记录一次性释放）。
+            tx.savepoints = []
             return {"outcome": "committed", "tx_id": tx_id, "changes": summary, "grants": grants}
 
     def rollback(self, tx_id: str, reason: str = "user") -> Dict[str, Any]:
@@ -325,6 +351,7 @@ class LockDrill:
             tx.close_reason = reason
             tx.holds.clear()
             tx.pending = None
+            tx.savepoints = []
 
             reason_text = "诊断建议确认" if reason == "cycle_confirm" else "用户手动"
             self._log(
@@ -351,6 +378,174 @@ class LockDrill:
                 "cancelled_wait": cancelled_wait,
                 "grants": grants,
             }
+
+    # -- 保存点 -------------------------------------------------------------
+
+    def create_savepoint(self, tx_id: str, name: str) -> Dict[str, Any]:
+        """在当前事务内设置保存点。
+
+        只允许在事务进行中（active）时设置；等锁期间不允许（此时只能回退）。
+        同一事务内名称必须唯一；允许与其它事务的同名保存点共存。
+        """
+        with self._rl:
+            tx = self._get_open_tx(tx_id)
+            if not isinstance(name, str):
+                raise EngineError("bad_savepoint_name", "保存点名称必须是文本。", 400)
+            clean = name.strip()
+            if not clean:
+                raise EngineError("bad_savepoint_name", "保存点名称不能为空。", 400)
+            if len(clean) > 40:
+                raise EngineError("bad_savepoint_name", "保存点名称最多 40 个字符。", 400)
+            if tx.status == STATUS_WAITING:
+                raise EngineError(
+                    "tx_waiting",
+                    f"事务 {tx_id} 正在等待 {tx.pending['row_id']} 的行锁，等锁期间不能设置保存点。",
+                    409,
+                )
+            if any(sp.name == clean for sp in tx.savepoints):
+                raise EngineError(
+                    "savepoint_exists",
+                    f"事务 {tx_id} 已存在名为「{clean}」的保存点，请换一个名称。",
+                    409,
+                )
+            tx.sp_seq += 1
+            sp = Savepoint(
+                name=clean,
+                seq=tx.sp_seq,
+                wall=self._now_wall(),
+                delta_by_row=dict(tx.delta_by_row),
+                holds=set(tx.holds),
+                touched_rows=set(tx.touched_rows),
+                change_steps=tx.change_steps,
+            )
+            tx.savepoints.append(sp)
+            self._log(
+                "savepoint",
+                f"{tx_id} 设置保存点「{clean}」：记录 {len(sp.delta_by_row)} 行改动、"
+                f"已持有 {len(sp.holds)} 把行锁（{', '.join(sorted(sp.holds)) if sp.holds else '无'}）；"
+                f"当前共 {len(tx.savepoints)} 个保存点。",
+            )
+            return {
+                "outcome": "savepoint_created",
+                "tx_id": tx_id,
+                "savepoint": self._savepoint_public_locked(sp),
+                "savepoints": [self._savepoint_public_locked(s) for s in tx.savepoints],
+            }
+
+    def rollback_to_savepoint(self, tx_id: str, name: str) -> Dict[str, Any]:
+        """回退到指定保存点（事务继续进行，不结束）。
+
+        撤销设点之后本事务的改动与排队请求：
+        - 恢复设点时的私有改动、改动行与步数；
+        - 设点后新增的持锁行释放，按各自队列原顺序授予等待者；
+        - 若当前有排队请求（等锁中），一并撤销；
+        - 目标点保留，比它更晚的保存点清除；
+        - 目标点不存在时不改动任何状态，返回 ``savepoint_not_found`` 提示重选。
+        """
+        with self._rl:
+            tx = self._get_open_tx(tx_id)
+            clean = name.strip() if isinstance(name, str) else ""
+            target = next((sp for sp in tx.savepoints if sp.name == clean), None)
+            if target is None:
+                available = [sp.name for sp in tx.savepoints]
+                self._log(
+                    "warn",
+                    f"{tx_id} 回退失败：保存点「{clean}」不存在或已被清除；"
+                    f"当前可选：{('、'.join(available) if available else '无')}。事务与队列保持原样。",
+                )
+                raise EngineError(
+                    "savepoint_not_found",
+                    f"事务 {tx_id} 没有可用的保存点「{clean}」"
+                    + ("（可能已被更早的回退清除）" if clean else "（名称不能为空）")
+                    + "，请重新选择。事务与锁队列未做任何改动。",
+                    409,
+                )
+
+            was_waiting = tx.status == STATUS_WAITING
+            cancelled_wait: Optional[Dict[str, Any]] = None
+
+            # 1) 撤销设点之后仍挂在队列里的等待请求（等锁时回退的场景）。
+            if was_waiting and tx.pending is not None:
+                p = tx.pending
+                lock = self.locks[p["row_id"]]
+                before = len(lock.queue)
+                lock.queue = deque(q for q in lock.queue if q.req_id != p["req_id"])
+                cancelled_wait = {
+                    "row_id": p["row_id"],
+                    "req_id": p["req_id"],
+                    "removed": before - len(lock.queue),
+                }
+                self._log(
+                    "sp_rollback",
+                    f"{tx_id} 回退到「{clean}」：撤销其在 {p['row_id']} 队列中的排队请求"
+                    f"（req #{p['req_id']}）。",
+                )
+
+            # 2) 计算恢复差异。设点后新增的持锁行要释放；设点时已持有的锁保留。
+            #    私有改动直接替换为设点时的快照（反复改同一行只保留每行一个整数）。
+            discarded = sorted(
+                (r, d) for r, d in tx.delta_by_row.items()
+                if target.delta_by_row.get(r, 0) != d
+            )
+            released = sorted(tx.holds - target.holds)
+            kept_locks = sorted(target.holds)
+
+            tx.delta_by_row = dict(target.delta_by_row)
+            tx.touched_rows = set(target.touched_rows)
+            tx.change_steps = target.change_steps
+            tx.holds = set(target.holds)
+            tx.pending = None
+            tx.status = STATUS_ACTIVE
+            # 目标点保留，比它晚的点清除（按设立序号）。
+            tx.savepoints = [sp for sp in tx.savepoints if sp.seq <= target.seq]
+
+            self._log(
+                "sp_rollback",
+                f"{tx_id} 回退到保存点「{clean}」：撤销 {len(discarded)} 行改动"
+                + ("（" + "，".join(f"{r} {d:+d}" for r, d in discarded) + "）" if discarded else "（无差异）")
+                + f"，保留设点时已持有的 {len(kept_locks)} 把锁"
+                + f"（{', '.join(kept_locks) if kept_locks else '无'}），"
+                + f"释放设点后获得的 {len(released)} 把锁"
+                + f"（{', '.join(released) if released else '无'}）；"
+                + f"保留保存点「{clean}」，清除更晚的保存点。",
+            )
+
+            # 3) 释放设点之后获得的锁，并逐行按原队列顺序交接。
+            grants = self._release_and_pump_locked(tx_id, released)
+            for g in grants:
+                self._log(
+                    "grant",
+                    f"FIFO 接手：{g['tx_id']} 在 {g['row_id']} 上的排队请求按原顺序获得写锁，"
+                    f"改动 {g['delta']:+d} 生效，现持有 {g['row_id']}。",
+                )
+
+            return {
+                "outcome": "savepoint_rolled_back",
+                "tx_id": tx_id,
+                "savepoint": target.name,
+                "discarded_changes": [{"row_id": r, "delta": d} for r, d in discarded],
+                "restored_changes": [
+                    {"row_id": r, "delta": d} for r, d in sorted(tx.delta_by_row.items())
+                ],
+                "released_rows": released,
+                "kept_locks": kept_locks,
+                "cancelled_wait": cancelled_wait,
+                "grants": grants,
+                "savepoints": [self._savepoint_public_locked(sp) for sp in tx.savepoints],
+            }
+
+    def _savepoint_public_locked(self, sp: Savepoint) -> Dict[str, Any]:
+        return {
+            "name": sp.name,
+            "seq": sp.seq,
+            "wall": sp.wall,
+            "records": len(sp.delta_by_row) + len(sp.holds),
+            "changed_rows": len(sp.touched_rows),
+            "change_steps": sp.change_steps,
+            "holds": sorted(sp.holds),
+            "delta_by_row": {r: d for r, d in sorted(sp.delta_by_row.items())},
+        }
+
 
     # -- 锁队列内部逻辑 -----------------------------------------------------
 
@@ -636,6 +831,7 @@ class LockDrill:
             "pending": pending,
             "closed_wall": tx.closed_wall,
             "close_reason": tx.close_reason,
+            "savepoints": [self._savepoint_public_locked(sp) for sp in tx.savepoints],
         }
 
     def snapshot(self) -> Dict[str, Any]:

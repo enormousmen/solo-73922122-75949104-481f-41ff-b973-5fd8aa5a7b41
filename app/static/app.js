@@ -57,6 +57,10 @@
         // 诊断过期：由 confirmCycle 专门处理，这里不弹通用 toast
         return json;
       }
+      if (json && json.code === 'savepoint_not_found') {
+        // 保存点已清除：由 rollbackToSavepoint 提示重选，这里不弹通用 toast
+        return json;
+      }
       toast(msg, 'error');
       return json || { ok: false, error: { message: msg } };
     }
@@ -219,7 +223,8 @@
         (p.delta > 0 ? ' +' : ' ') + p.delta + '</strong> 的请求正在排队：</div>' +
         '<div class="wait-chain">' + esc(t.id) + ' ──等 ' + esc(p.row_id) + '──▶ 持锁者 ' + esc(p.holder) +
         '（队列第 ' + p.position + ' / ' + p.queue_length + ' 位）</div>' +
-        '<div style="margin-top:4px">等锁期间该事务只能<strong>回滚</strong>；锁按 FIFO 在释放后依次授予。</div>' +
+        '<div style="margin-top:4px">等锁期间该事务不能继续修改或提交，只能<strong>回滚</strong>；' +
+        '如有更早的保存点，也可回退（会撤销这条排队请求）。锁按 FIFO 在释放后依次授予。</div>' +
         '</div>';
     }
 
@@ -252,9 +257,35 @@
       '</form>'
     );
 
+    // 保存点：进行中可设置/回退；等锁时可回退（撤销排队请求），不能新设。
+    const savepoints = t.savepoints || [];
+    const spDraft = drafts[t.id + '::sp'] || '';
+    const spChips = savepoints.length ? (
+      '<div class="sp-list">' + savepoints.map((sp) =>
+        '<span class="sp-chip" data-sp-chip="' + esc(sp.name) + '">' +
+          '<span class="sp-name">⚑ ' + esc(sp.name) + '</span>' +
+          '<span class="sp-meta">记录 ' + sp.records + ' 项 · ' + sp.changed_rows + ' 行 / ' + sp.change_steps + ' 步</span>' +
+          '<button type="button" class="btn-sp" data-act="sp-rollback" data-tx="' + esc(t.id) +
+            '" data-sp="' + esc(sp.name) + '">↩ 回退到此</button>' +
+        '</span>').join('') + '</div>'
+    ) : '<div class="queue-empty">未设置保存点</div>';
+    const spFormHtml = waiting ? (
+      '<div class="sp-hint">⏳ 等锁期间不能新设保存点；如有更早的保存点，可直接回退，会撤销当前的排队请求。</div>'
+    ) : (
+      '<form class="sp-form" data-tx="' + esc(t.id) + '">' +
+        '<input name="sp_name" maxlength="40" placeholder="保存点名称（本事务内唯一）" value="' + esc(spDraft) +
+               '" data-focus-key="' + esc(t.id) + ':sp" aria-label="保存点名称">' +
+        '<button type="submit" class="btn-sp-create">＋ 设置保存点</button>' +
+      '</form>'
+    );
+    const spSection = '<div class="sp-section">' +
+      '<div class="tx-section-label">保存点（回退只撤销设点后的改动，保留设点时已持有的锁）</div>' +
+      spChips + spFormHtml +
+      '</div>';
+
     const actionsHtml = waiting ? (
       '<div class="tx-actions">' +
-        '<button type="button" class="btn btn-red" data-act="rollback" data-tx="' + esc(t.id) + '">↩ 回滚该事务（唯一可做操作）</button>' +
+        '<button type="button" class="btn btn-red" data-act="rollback" data-tx="' + esc(t.id) + '">↩ 回滚该事务（终态回滚）</button>' +
       '</div>'
     ) : (
       '<div class="tx-actions">' +
@@ -273,6 +304,7 @@
       changesHtml +
       bodyExtra +
       formHtml +
+      spSection +
       actionsHtml +
       '</article>';
   }
@@ -386,6 +418,7 @@
     return ({
       info: '信息', open: '开启', lock: '授锁', wait: '等待', grant: '接手',
       commit: '提交', rollback: '回滚', cycle: '环', warn: '警告', ok: '确认',
+      savepoint: '设点', sp_rollback: '回退',
     })[k] || k;
   }
 
@@ -466,6 +499,48 @@
     }
   }
 
+  async function submitSavepoint(form) {
+    const txId = form.dataset.tx;
+    const name = form.elements.sp_name.value.trim();
+    if (!name) {
+      toast('请输入保存点名称（本事务内唯一，最多 40 字符）。', 'error');
+      form.elements.sp_name.focus();
+      return;
+    }
+    const j = await apiPost('/api/transactions/' + encodeURIComponent(txId) + '/savepoints',
+      { name: name });
+    if (j && j.ok) {
+      drafts[txId + '::sp'] = '';
+      toast(txId + ' 已设置保存点「' + name + '」。', 'success');
+      await refresh();
+    }
+  }
+
+  async function rollbackToSavepoint(btn) {
+    const txId = btn.dataset.tx;
+    const name = btn.dataset.sp;
+    if (!window.confirm(
+      '回退 ' + txId + ' 到保存点「' + name + '」？\n' +
+      '将撤销该事务在设点之后的所有改动（含排队请求），只保留设点时已持有的锁；\n' +
+      '目标保存点保留，比它更晚的保存点会被清除。事务继续进行。')) return;
+    const j = await apiPost(
+      '/api/transactions/' + encodeURIComponent(txId) + '/savepoints/rollback', { name: name });
+    if (!j) return;
+    if (j && j.ok) {
+      const r = j.result;
+      const g = r.grants || [];
+      toast(txId + ' 已回退到「' + name + '」' +
+        (r.released_rows && r.released_rows.length ? '；释放 ' + r.released_rows.join('、') : '') +
+        (g.length ? '；' + g.map((x) => x.tx_id + ' 接手 ' + x.row_id).join('、') : '') + '。', 'success');
+      drafts[txId + '::sp'] = '';
+      await refresh();
+      captureDiagnosis();
+    } else if (j.code === 'savepoint_not_found') {
+      toast(j.message || '保存点已不存在，请重新选择。', 'error');
+      await refresh();
+    }
+  }
+
   async function txAction(txId, act) {
     if (act === 'commit') {
       if (!window.confirm('确认提交事务 ' + txId + '？其全部改动将写入公共库存并释放所有行锁。')) return;
@@ -535,10 +610,14 @@
 
     // 事务网格事件委托
     $('#tx-grid').addEventListener('submit', (e) => {
+      const spForm = e.target.closest('form.sp-form');
+      if (spForm) { e.preventDefault(); submitSavepoint(spForm); return; }
       const form = e.target.closest('form.modify-form');
       if (form) { e.preventDefault(); submitModify(form); }
     });
     $('#tx-grid').addEventListener('click', (e) => {
+      const spBtn = e.target.closest('button[data-act="sp-rollback"]');
+      if (spBtn) { rollbackToSavepoint(spBtn); return; }
       const quick = e.target.closest('button[data-quick]');
       if (quick) {
         const txId = quick.dataset.tx;
@@ -582,6 +661,7 @@
       const txId = card.dataset.txCard;
       if (el.name === 'delta') drafts[txId + '::delta'] = el.value;
       if (el.name === 'row_id') drafts[txId + '::row'] = el.value;
+      if (el.name === 'sp_name') drafts[txId + '::sp'] = el.value;
     });
     $('#tx-grid').addEventListener('change', (e) => {
       const el = e.target;

@@ -4,8 +4,8 @@
   [PASS] GET / 返回 200
   [PASS] 首页包含标题「库存行锁演练台」
   [PASS] 首页引用 app.js / styles.css
-  [PASS] 静态资源 /static/app.js 可访问（25889 字节）
-  [PASS] 静态资源 /static/styles.css 可访问（15643 字节）
+  [PASS] 静态资源 /static/app.js 可访问（29931 字节）
+  [PASS] 静态资源 /static/styles.css 可访问（17292 字节）
   [PASS] GET /api/health 正常
 
 ==============================================================================
